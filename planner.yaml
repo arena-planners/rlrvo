@@ -1,4 +1,4 @@
-action_type: omnidirectional
+action_type: differential_drive
 sensor_needs: []
 controls_orientation: false
 
