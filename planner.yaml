@@ -1,4 +1,4 @@
-action_type: omnidirectional
+action_type: differential_drive
 sensor_needs: []
 controls_orientation: false
 
@@ -43,4 +43,4 @@ observations:
     subgoal_from_plan:
       type: SubgoalGenerator
       params:
-        lookahead: 2.0
+        lookahead: 100.0

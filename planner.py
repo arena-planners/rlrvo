@@ -22,14 +22,20 @@ _RNN_HIDDEN_DIM: int = 256
 _HIDDEN_SIZES_AC: tuple[int, int] = (256, 256)
 _HIDDEN_SIZES_V: tuple[int, int] = (256, 256)
 _RNN_MODE: str = "biGRU"
-_V_PREF: float = 1.0
-_RADIUS: float = 0.3
-_PED_RADIUS: float = 0.3
+_V_MAX: float = 1.5
+_W_MAX: float = 1.5
+_RADIUS: float = 0.4
+_PED_RADIUS: float = 0.2
+_NEIGHBOR_REGION: float = 4.0
+_GOAL_THRESHOLD: float = 0.2
 _CTIME_THRESHOLD: float = 5.0
 _ACCELER_VEL: float = 1.0
+_TURN_TIME: float = 0.2
+_TURN_TOLERANCE: float = 0.1
+_MIN_SPEED: float = 0.02
 
 _policy: rnn_ac | None = None
-_prev_vel: list[float] = [0.0, 0.0]
+_prev_action: tuple[float, float] = (0.0, 0.0)
 
 
 def _get_policy() -> rnn_ac:
@@ -62,6 +68,19 @@ def _wraptopi(angle: float) -> float:
     return (angle + math.pi) % (2 * math.pi) - math.pi
 
 
+def _collision_time(rel_x: float, rel_y: float, rel_vx: float, rel_vy: float, r: float) -> float:
+    a = rel_vx * rel_vx + rel_vy * rel_vy
+    b = 2.0 * (rel_x * rel_vx + rel_y * rel_vy)
+    c = rel_x * rel_x + rel_y * rel_y - r * r
+    if c <= 0.0:
+        return 0.0
+    disc = b * b - 4.0 * a * c
+    if disc <= 0.0:
+        return math.inf
+    root = math.sqrt(disc)
+    return min((t for t in ((-b + root) / (2.0 * a), (-b - root) / (2.0 * a)) if t >= 0.0), default=math.inf)
+
+
 def _vo_entry(
     x: float,
     y: float,
@@ -72,39 +91,47 @@ def _vo_entry(
     my: float,
     mvx: float,
     mvy: float,
+    action: tuple[float, float],
     mr: float = _PED_RADIUS,
     ctime_threshold: float = _CTIME_THRESHOLD,
 ) -> list[float]:
+    """Velocity obstacle of one pedestrian for the velocity `action`, a plain VO for one who stands still."""
     rel_x = x - mx
     rel_y = y - my
-    dis = math.sqrt(rel_x * rel_x + rel_y * rel_y)
-    dis = max(dis, r + mr + 1e-6)
+    dis = math.hypot(rel_x, rel_y)
     angle_mr = math.atan2(my - y, mx - x)
-    half_angle = math.asin(min((r + mr) / dis, 1.0))
+    half_angle = math.asin((r + mr) / max(dis, r + mr))
     left_ori = _wraptopi(angle_mr + half_angle)
     right_ori = _wraptopi(angle_mr - half_angle)
-    apex_vx = (vx + mvx) / 2.0
-    apex_vy = (vy + mvy) / 2.0
-    min_dis = max(dis - mr, 0.0)
-    rel_speed = math.sqrt((vx - mvx) ** 2 + (vy - mvy) ** 2)
-    if rel_speed < 1e-6:
-        exp_time = ctime_threshold + 10.0
+    left = (math.cos(left_ori), math.sin(left_ori))
+    right = (math.cos(right_ori), math.sin(right_ori))
+    if mvx == 0.0 and mvy == 0.0:
+        apex = (mvx, mvy)
+        rel_vel = (action[0] - mvx, action[1] - mvy)
     else:
-        exp_time = min(max(min_dis / rel_speed, 0.0), ctime_threshold + 10.0)
-    exp_time_inv = 1.0 / (exp_time + 0.2)
-    return [
-        apex_vx,
-        apex_vy,
-        math.cos(left_ori),
-        math.sin(left_ori),
-        math.cos(right_ori),
-        math.sin(right_ori),
-        min_dis,
-        exp_time_inv,
-    ]
+        apex = ((vx + mvx) / 2.0, (vy + mvy) / 2.0)
+        rel_vel = (2.0 * action[0] - mvx - vx, 2.0 * action[1] - mvy - vy)
+    dx, dy = action[0] - apex[0], action[1] - apex[1]
+    exp_time = math.inf
+    if left[0] * dy - dx * left[1] <= 0.0 <= right[0] * dy - dx * right[1]:
+        exp_time = _collision_time(rel_x, rel_y, *rel_vel, r + mr)
+        if exp_time >= ctime_threshold:
+            exp_time = math.inf
+    return [*apex, *left, *right, dis - mr, 1.0 / (exp_time + 0.2)]
+
+
+def _to_diff_drive(vx: float, vy: float, theta: float) -> list[float]:
+    """The unicycle command the policy's training robot derives from a world-frame velocity."""
+    speed = min(math.hypot(vx, vy), _V_MAX)
+    if speed <= _MIN_SPEED:
+        return [0.0, 0.0]
+    err = _wraptopi(math.atan2(vy, vx) - theta)
+    omega = 0.0 if abs(err) < _TURN_TOLERANCE else min(err / _TURN_TIME, _W_MAX)
+    return [max(speed * math.cos(err), 0.0), omega]
 
 
 def step(features: dict) -> list[float]:
+    global _prev_action
     policy = _get_policy()
 
     robot_pose = features.get("robot_pose")
@@ -115,8 +142,9 @@ def step(features: dict) -> list[float]:
     px = float(robot_pose[0])
     py = float(robot_pose[1])
     theta = float(robot_pose[2])
-    vx = float(robot_state[2]) if len(robot_state) > 3 else 0.0
-    vy = float(robot_state[3]) if len(robot_state) > 3 else 0.0
+    cos_t, sin_t = math.cos(theta), math.sin(theta)
+    vx = float(robot_state[2]) * cos_t - float(robot_state[3]) * sin_t
+    vy = float(robot_state[2]) * sin_t + float(robot_state[3]) * cos_t
 
     goal_pose = features.get("goal_pose")
     target: tuple[float, float] | None = None
@@ -127,10 +155,10 @@ def step(features: dict) -> list[float]:
     gx, gy = target
 
     dist = math.hypot(gx - px, gy - py)
-    if dist < 1e-3:
-        return [0.0, 0.0]
-    des_vx = _V_PREF * (gx - px) / dist
-    des_vy = _V_PREF * (gy - py) / dist
+    des_vx, des_vy = 0.0, 0.0
+    if dist > _GOAL_THRESHOLD:
+        des_vx = _V_MAX * (gx - px) / dist
+        des_vy = _V_MAX * (gy - py) / dist
 
     propri_obs = np.array([vx, vy, des_vx, des_vy, theta, _RADIUS], dtype=np.float32)
 
@@ -141,35 +169,34 @@ def step(features: dict) -> list[float]:
     for ped in peds:
         mx = float(ped[1])
         my = float(ped[2])
+        if not 0.0 < math.hypot(mx - px, my - py) <= _NEIGHBOR_REGION:
+            continue
         mvx = float(ped[3]) if len(ped) > 3 else 0.0
         mvy = float(ped[4]) if len(ped) > 4 else 0.0
-        vo_entries.append(_vo_entry(px, py, vx, vy, _RADIUS, mx, my, mvx, mvy))
+        vo_entries.append(_vo_entry(px, py, vx, vy, _RADIUS, mx, my, mvx, mvy, _prev_action))
 
-    vo_entries.sort(key=lambda e: e[-1], reverse=True)
-    vo_entries = vo_entries[:_NM]
+    vo_entries.sort(key=lambda e: (-e[-1], e[-2]), reverse=True)
+    vo_entries = vo_entries[-_NM:]
 
     if not vo_entries:
         exter_obs = np.zeros(_RNN_INPUT_DIM, dtype=np.float32)
     else:
         exter_obs = np.array(vo_entries, dtype=np.float32).flatten()
 
-    obs = np.concatenate([propri_obs, exter_obs]).astype(np.float32)
+    obs = np.round(np.concatenate([propri_obs, exter_obs]), 2).astype(np.float32)
     obs_tensor = torch.as_tensor(obs, dtype=torch.float32)
 
     with torch.no_grad():
-        a_inc = policy.act(obs_tensor, std_factor=1e-5)
+        a_inc = np.round(policy.act(obs_tensor, std_factor=1e-5), 2)
 
-    global _prev_vel
-    abs_vx = float(np.clip(_prev_vel[0] + _ACCELER_VEL * float(a_inc[0]), -_V_PREF, _V_PREF))
-    abs_vy = float(np.clip(_prev_vel[1] + _ACCELER_VEL * float(a_inc[1]), -_V_PREF, _V_PREF))
-    _prev_vel = [abs_vx, abs_vy]
-
-    return [abs_vx, abs_vy]
+    _prev_action = (vx + _ACCELER_VEL * float(a_inc[0]), vy + _ACCELER_VEL * float(a_inc[1]))
+    cmd_vx, cmd_vy = (max(-_V_MAX, min(_V_MAX, c)) for c in _prev_action)
+    return _to_diff_drive(cmd_vx, cmd_vy, theta)
 
 
 def on_reset(episode_id: str, initial_state: dict | None) -> None:
-    global _prev_vel
-    _prev_vel = [0.0, 0.0]
+    global _prev_action
+    _prev_action = (0.0, 0.0)
 
 
 if __name__ == "__main__":
