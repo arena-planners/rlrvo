@@ -5,7 +5,7 @@ this loads on CPU-only nodes."""
 import numpy as np
 import torch
 import torch.nn as nn
-from gym.spaces import Box
+from gymnasium.spaces import Box
 from torch.distributions.normal import Normal
 from torch.nn.utils.rnn import pack_padded_sequence, pad_sequence
 

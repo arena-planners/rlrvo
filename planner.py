@@ -9,7 +9,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 from arena_planners.sdk import load_manifest, main_loop
-from gym.spaces import Box
+from gymnasium.spaces import Box
 
 from policy_rnn_ac import rnn_ac
 

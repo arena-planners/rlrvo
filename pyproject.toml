@@ -2,12 +2,12 @@
 name = "arena_planners_rlrvo"
 version = "0.0.0"
 description = "rl_rvo_nav adapter for arena_planners bridge."
-requires-python = ">=3.10,<3.12"
+requires-python = "==3.12.*"
 dependencies = [
     "arena_planners",
     "torch>=2.14,<2.15",
-    "numpy<2",
-    "gym==0.23.1",
+    "numpy~=2.5",
+    "gymnasium~=1.4",
     "pyyaml",
 ]
 
